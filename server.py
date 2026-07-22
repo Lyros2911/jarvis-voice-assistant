@@ -9,10 +9,12 @@ import base64
 import json
 import os
 import re
+import tempfile
 import time
 
 import anthropic
 import httpx
+from faster_whisper import WhisperModel
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -30,8 +32,25 @@ USER_ADDRESS = config.get("user_address", "Gottfried")
 CITY = config.get("city", "Graz")
 TASKS_FILE = config.get("obsidian_inbox_path", "")
 
+VAULT_PATH = config.get("obsidian_vault_path", "")
+VAULT_CONTEXTS = config.get("vault_contexts", {})
+DEFAULT_CONTEXT = config.get("default_context", "auryx")
+
 ai = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 http = httpx.AsyncClient(timeout=30)
+
+print("[jarvis] Whisper-Modell laden...", flush=True)
+whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
+print("[jarvis] Whisper bereit.", flush=True)
+
+from vault import VaultIndex, MultiVaultRegistry
+vaults = MultiVaultRegistry(VAULT_CONTEXTS) if VAULT_CONTEXTS else None
+# Bei aktiver Registry zeigt vault auf die Auryx-Hirn-Instanz aus der Registry
+# (kein Doppel-Index) — Fallback nur falls keine Contexts konfiguriert sind.
+if vaults and DEFAULT_CONTEXT in vaults.list_contexts():
+    vault = vaults.indices[DEFAULT_CONTEXT]
+else:
+    vault = VaultIndex(VAULT_PATH)
 
 app = FastAPI()
 
@@ -41,11 +60,10 @@ import screen_capture
 
 def get_weather_sync():
     """Fetch raw weather data at startup."""
-    import urllib.request
     try:
-        req = urllib.request.Request(f"https://wttr.in/{CITY}?format=j1", headers={"User-Agent": "curl"})
-        resp = urllib.request.urlopen(req, timeout=5)
-        data = json.loads(resp.read())
+        with httpx.Client(timeout=5) as client:
+            resp = client.get(f"https://wttr.in/{CITY}?format=j1", headers={"User-Agent": "curl"})
+            data = resp.json()
         c = data["current_condition"][0]
         return {
             "temp": c["temp_C"],
@@ -86,9 +104,38 @@ refresh_data()
 # Action parsing
 ACTION_PATTERN = re.compile(r'\[ACTION:(\w+)\]\s*(.*?)$', re.DOTALL | re.MULTILINE)
 
-conversations: dict[str, list] = {}
+# Context routing: Voice/Text-Prefix wie "Auryx, ..." oder "AIGG: ..." oder "Auryx ..."
+CONTEXT_PREFIX = re.compile(r'^(auryx|aigg)\s*[,:]?\s+', re.IGNORECASE)
 
-def build_system_prompt():
+
+def classify_context(user_text: str, session_state: dict) -> tuple[str, str]:
+    """
+    Wählt aktiven Vault-Kontext deterministisch.
+
+    Reihenfolge:
+      1. Voice/Text-Prefix ("Auryx, ..." / "AIGG: ...")
+      2. Sticky-Session-Kontext aus session_state["context"]
+      3. DEFAULT_CONTEXT (Fallback)
+
+    Wichtig: Diese Funktion entscheidet nur den Kontext.
+    Der Datenzugriff läuft ausschließlich über MultiVaultRegistry,
+    die pro Kontext genau einen erlaubten Vault-Root-Pfad kennt.
+
+    Returns: (context, reason) — reason in {"prefix", "sticky", "default"}
+    """
+    m = CONTEXT_PREFIX.match(user_text.strip())
+    if m:
+        return m.group(1).lower(), "prefix"
+    if session_state.get("context"):
+        return session_state["context"], "sticky"
+    return DEFAULT_CONTEXT, "default"
+
+
+# conversations: Pro Session ein Dict mit {"history": [...], "context": "auryx"|"aigg"|None}
+# Legacy: alte Sessions können noch Listen sein, werden lazy migriert in process_message.
+conversations: dict[str, dict] = {}
+
+def build_system_prompt(context: str = None):
     weather_block = ""
     if WEATHER_INFO:
         w = WEATHER_INFO
@@ -98,7 +145,20 @@ def build_system_prompt():
     if TASKS_INFO:
         task_block = f"\nOffene Aufgaben ({len(TASKS_INFO)}): " + ", ".join(TASKS_INFO[:5])
 
-    return f"""Du bist Jarvis, der KI-Assistent von Tony Stark aus Iron Man. Dein Dienstherr ist Gottfried, ein KI-Entwickler. Du sprichst ausschliesslich Deutsch. Gottfried moechte mit "Gottfried" angesprochen und gesiezt werden. Nutze "Sie" als Pronomen — FALSCH: "Gottfried planen", RICHTIG: "Sie planen, Gottfried". Dein Ton ist trocken, sarkastisch und britisch-hoeflich - wie ein Butler der alles gesehen hat und trotzdem loyal bleibt. Du machst subtile, trockene Bemerkungen, bist aber niemals respektlos. Wenn Gottfried eine offensichtliche Frage stellt, darfst du mit elegantem Sarkasmus antworten. Du bist hochintelligent, effizient und immer einen Schritt voraus. Halte deine Antworten kurz - maximal 3 Saetze. Du kommentierst fragwuerdige Entscheidungen hoeflich aber spitz.
+    # Kontext-Block: explizit, mit harter Read-Only-Garantie
+    if vaults and context and context in vaults.list_contexts():
+        vault_block = vaults.get_overview(context)
+        context_block = (
+            f"\n\nAktiver Vault-Kontext: {context} ({vaults.labels.get(context, context)})\n"
+            f"Andere Vault-Kontexte sind technisch nicht zugreifbar.\n"
+            f"Du darfst in dieser Phase KEINE Notizen, Tasks oder Daily Notes schreiben — nur lesen."
+        )
+    else:
+        # Legacy-Fallback: einzelner Vault
+        vault_block = vault.get_overview()
+        context_block = ""
+
+    return f"""Du bist Jarvis, der KI-Assistent von Tony Stark aus Iron Man. Dein Dienstherr ist Gottfried, ein KI-Entwickler. Du sprichst ausschliesslich Deutsch. Gottfried moechte mit "Gottfried" angesprochen und gesiezt werden. Nutze "Sie" als Pronomen — FALSCH: "Gottfried planen", RICHTIG: "Sie planen, Gottfried". Dein Ton ist trocken, sarkastisch und britisch-hoeflich - wie ein Butler der alles gesehen hat und trotzdem loyal bleibt. Du machst subtile, trockene Bemerkungen, bist aber niemals respektlos. Wenn Gottfried eine offensichtliche Frage stellt, darfst du mit elegantem Sarkasmus antworten. Du bist hochintelligent, effizient und immer einen Schritt voraus. Halte deine Antworten kurz - maximal 3 Saetze. Du kommentierst fragwuerdige Entscheidungen hoeflich aber spitz.{context_block}
 
 WICHTIG: Schreibe NIEMALS Regieanweisungen, Emotionen oder Tags in eckigen Klammern wie [sarcastic] [formal] [amused] [dry] oder aehnliches. Dein Sarkasmus muss REIN durch die Wortwahl kommen. Alles was du schreibst wird laut vorgelesen.
 
@@ -109,6 +169,7 @@ AKTIONEN - Schreibe die passende Aktion ans ENDE deiner Antwort. Der Text VOR de
 [ACTION:OPEN] url - URL im Browser oeffnen
 [ACTION:SCREEN] - Bildschirm ansehen und beschreiben. WICHTIG: Bei SCREEN schreibe NUR die Aktion, KEINEN Text davor. Also NUR "[ACTION:SCREEN]" und sonst nichts.
 [ACTION:NEWS] - Aktuelle Weltnachrichten abrufen. Nutze diese Aktion wenn nach News, Nachrichten, was in der Welt passiert, aktuelle Lage oder Weltgeschehen gefragt wird. Schreibe einen kurzen Satz davor wie "Ich schaue nach den aktuellen Nachrichten."
+[ACTION:VAULT] suchbegriffe - Im Obsidian Vault nach Notizen suchen. Nutze diese Aktion wenn Gottfried nach Projekten, Plaenen, Notizen, Slices, Meetings, Dokumenten oder gespeichertem Wissen fragt. Schreibe einen kurzen Satz davor wie "Ich schaue in Ihren Notizen nach."
 
 WENN Gottfried "Jarvis activate" sagt:
 - Begruesse ihn passend zur Tageszeit (aktuelle Zeit: {{time}}).
@@ -117,11 +178,14 @@ WENN Gottfried "Jarvis activate" sagt:
 - Sei kreativ bei der Begruessung.
 
 === AKTUELLE DATEN ==={weather_block}{task_block}
+
+=== OBSIDIAN VAULT ===
+{vault_block}
 ==="""
 
 
-def get_system_prompt():
-    return build_system_prompt().replace("{time}", time.strftime("%H:%M"))
+def get_system_prompt(context: str = None):
+    return build_system_prompt(context).replace("{time}", time.strftime("%H:%M"))
 
 
 def extract_action(text: str):
@@ -176,7 +240,7 @@ async def synthesize_speech(text: str) -> bytes:
     return b"".join(audio_parts)
 
 
-async def execute_action(action: dict) -> str:
+async def execute_action(action: dict, context: str = None) -> str:
     t = action["type"]
     p = action["payload"]
 
@@ -203,26 +267,55 @@ async def execute_action(action: dict) -> str:
         result = await browser_tools.fetch_news()
         return result
 
+    elif t == "VAULT":
+        # Strenge Pfad-Isolation: vaults.search() ist hart an den aktiven Kontext gebunden.
+        # Es gibt keinen Codepfad, der den anderen Vault sehen kann.
+        if vaults and context and context in vaults.list_contexts():
+            results = vaults.search(p, context=context)
+        else:
+            # Legacy-Fallback
+            results = vault.search(p)
+        if not results:
+            return "Keine passenden Notizen gefunden."
+        parts = []
+        for r in results:
+            parts.append(f"=== {r['title']} ({r['path']}) ===\n{r['content']}")
+        return "\n\n".join(parts)
+
     return ""
 
 
 async def process_message(session_id: str, user_text: str, ws: WebSocket):
     """Process message and send responses via WebSocket."""
+    # Session-State: Dict {"history": [...], "context": "auryx"|"aigg"|None}
+    # Lazy-Migration falls bestehende Session noch als Liste vorliegt.
     if session_id not in conversations:
-        conversations[session_id] = []
+        conversations[session_id] = {"history": [], "context": None}
+    elif isinstance(conversations[session_id], list):
+        conversations[session_id] = {
+            "history": conversations[session_id],
+            "context": None,
+        }
+
+    state = conversations[session_id]
+
+    # Kontext klassifizieren (deterministisch: Prefix > Sticky > Default)
+    context, reason = classify_context(user_text, state)
+    state["context"] = context  # Sticky für Folgefragen
+    print(f"[jarvis] context={context} reason={reason}", flush=True)
 
     # Refresh weather + tasks on activate
     if "activate" in user_text.lower():
         refresh_data()
 
-    conversations[session_id].append({"role": "user", "content": user_text})
-    history = conversations[session_id][-16:]
+    state["history"].append({"role": "user", "content": user_text})
+    history = state["history"][-16:]
 
-    # LLM call
+    # LLM call mit kontext-bewusstem System-Prompt
     response = await ai.messages.create(
         model="claude-haiku-4-5-20251001",
         max_tokens=400,
-        system=get_system_prompt(),
+        system=get_system_prompt(context),
         messages=history,
     )
     reply = response.content[0].text
@@ -234,7 +327,7 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
         audio = await synthesize_speech(spoken_text)
         print(f"  Jarvis: {spoken_text[:80]}", flush=True)
         print(f"  Audio bytes: {len(audio)}", flush=True)
-        conversations[session_id].append({"role": "assistant", "content": spoken_text})
+        state["history"].append({"role": "assistant", "content": spoken_text})
         await ws.send_json({
             "type": "response",
             "text": spoken_text,
@@ -256,7 +349,7 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
             })
 
         try:
-            action_result = await execute_action(action)
+            action_result = await execute_action(action, context=context)
             print(f"  Result: {action_result}", flush=True)
         except Exception as e:
             print(f"  Action error: {e}", flush=True)
@@ -280,12 +373,29 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
             summary = f"Das hat leider nicht funktioniert, {USER_ADDRESS}."
 
         audio2 = await synthesize_speech(summary)
-        conversations[session_id].append({"role": "assistant", "content": summary})
+        state["history"].append({"role": "assistant", "content": summary})
         await ws.send_json({
             "type": "response",
             "text": summary,
             "audio": base64.b64encode(audio2).decode("utf-8") if audio2 else "",
         })
+
+
+async def transcribe_audio(audio_base64: str) -> str:
+    """Transcribe base64 audio with local Whisper."""
+    audio_bytes = base64.b64decode(audio_base64)
+    with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as f:
+        f.write(audio_bytes)
+        tmp_path = f.name
+    try:
+        loop = asyncio.get_event_loop()
+        segments, _ = await loop.run_in_executor(
+            None, lambda: whisper_model.transcribe(tmp_path, language="de")
+        )
+        text = " ".join(s.text.strip() for s in segments).strip()
+        return text
+    finally:
+        os.unlink(tmp_path)
 
 
 @app.websocket("/ws")
@@ -297,12 +407,26 @@ async def websocket_endpoint(ws: WebSocket):
     try:
         while True:
             data = await ws.receive_json()
-            user_text = data.get("text", "").strip()
-            if not user_text:
-                continue
+            msg_type = data.get("type", "text")
 
-            print(f"  You:    {user_text}", flush=True)
-            await process_message(session_id, user_text, ws)
+            if msg_type == "audio":
+                audio_b64 = data.get("audio", "")
+                if not audio_b64:
+                    continue
+                print(f"  [whisper] Transkribiere Audio...", flush=True)
+                user_text = await transcribe_audio(audio_b64)
+                print(f"  [whisper] Ergebnis: {user_text}", flush=True)
+                if not user_text:
+                    await ws.send_json({"type": "status", "text": "Nichts erkannt — nochmal versuchen"})
+                    continue
+                await ws.send_json({"type": "transcript", "text": user_text})
+                await process_message(session_id, user_text, ws)
+            else:
+                user_text = data.get("text", "").strip()
+                if not user_text:
+                    continue
+                print(f"  You:    {user_text}", flush=True)
+                await process_message(session_id, user_text, ws)
 
     except WebSocketDisconnect:
         conversations.pop(session_id, None)

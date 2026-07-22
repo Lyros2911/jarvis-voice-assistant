@@ -98,3 +98,33 @@ body {
     margin-bottom: 16px;
     font-size: 14px;
 }
+
+#input-bar {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 90%;
+    max-width: 500px;
+}
+
+#text-input {
+    width: 100%;
+    padding: 12px 16px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 24px;
+    color: #e0e0e0;
+    font-size: 14px;
+    outline: none;
+    font-family: inherit;
+}
+
+#text-input:focus {
+    border-color: #4a9eff;
+    background: rgba(255, 255, 255, 0.12);
+}
+
+#text-input::placeholder {
+    color: #555;
+}

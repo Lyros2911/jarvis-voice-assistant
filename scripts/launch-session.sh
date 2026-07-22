@@ -1,32 +1,51 @@
 #!/bin/bash
 # Jarvis — Launch Session (macOS)
+# Starts server, opens Chrome with Jarvis UI + configured URLs, plays YouTube
 
-# Get config
-CONFIG_PATH="$(dirname "$0")/../config.json"
-WORKSPACE_PATH=$(jq -r '.workspace_path' "$CONFIG_PATH")
-YOUTUBE_URL=$(jq -r '.youtube_track' "$CONFIG_PATH")
-BROWSER_URLS=$(jq -r '.browser_urls[]' "$CONFIG_PATH" | tr '\n' ' ')
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+CONFIG_PATH="$PROJECT_DIR/config.json"
+VENV_PYTHON="$PROJECT_DIR/.venv/bin/python"
 
-# 1. Start server in new Terminal window
-open -a Terminal "$WORKSPACE_PATH"
-sleep 1
-osascript -e "tell application \"Terminal\" to do script \"cd $WORKSPACE_PATH && python3 server.py\""
+# Read config
+YOUTUBE_URL=$(jq -r '.youtube_track // empty' "$CONFIG_PATH")
+BROWSER_URLS=$(jq -r '.browser_urls[]? // empty' "$CONFIG_PATH" 2>/dev/null)
 
-# 2. Open browser with Jarvis + URLs
-open -a "Google Chrome" "http://localhost:8340"
-for url in $BROWSER_URLS; do
-    open -a "Google Chrome" "$url"
+# 1. Start server in background
+cd "$PROJECT_DIR"
+$VENV_PYTHON server.py &
+SERVER_PID=$!
+echo "[jarvis] Server started (PID $SERVER_PID)"
+
+# 2. Wait for server to be ready
+for i in $(seq 1 15); do
+    if curl -s http://localhost:8340 > /dev/null 2>&1; then
+        break
+    fi
+    sleep 1
 done
 
-# 3. Open YouTube
-if [ ! -z "$YOUTUBE_URL" ]; then
+# 3. Open Chrome with Jarvis UI
+open -a "Google Chrome" "http://localhost:8340"
+
+# 4. Open configured URLs
+if [ -n "$BROWSER_URLS" ]; then
+    for url in $BROWSER_URLS; do
+        sleep 0.5
+        open -a "Google Chrome" "$url"
+    done
+fi
+
+# 5. Open YouTube
+if [ -n "$YOUTUBE_URL" ]; then
     open "$YOUTUBE_URL"
 fi
 
-# 4. Open VSCode
-CODE_APPS=$(jq -r '.apps[]' "$CONFIG_PATH" | grep -i vscode)
-if [ ! -z "$CODE_APPS" ]; then
-    open -a "Visual Studio Code" "$WORKSPACE_PATH"
+# 6. Open VS Code if configured
+CODE_APPS=$(jq -r '.apps[]? // empty' "$CONFIG_PATH" 2>/dev/null | grep -i vscode)
+if [ -n "$CODE_APPS" ]; then
+    open -a "Visual Studio Code" "$PROJECT_DIR"
 fi
 
 echo "[jarvis] Session launched — Jarvis is ready!"
+wait $SERVER_PID

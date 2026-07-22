@@ -1,4 +1,4 @@
-// Jarvis V2 — Frontend
+// Jarvis V2 — Frontend (Whisper Edition)
 const orb = document.getElementById('orb');
 const status = document.getElementById('status');
 const transcript = document.getElementById('transcript');
@@ -8,13 +8,17 @@ let audioQueue = [];
 let isPlaying = false;
 let audioUnlocked = false;
 
+// Recording state
+let mediaRecorder = null;
+let audioChunks = [];
+let isRecording = false;
+
 // Unlock audio on ANY user interaction
 function unlockAudio() {
     if (!audioUnlocked) {
         const silent = new Audio('data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7//////////////////////////////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYZNIGPkAAAAAAAAAAAAAAAAAAAA//tQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWGluZwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7//////////////////////////////////////////////////////////////////8AAAAATGF2YzU4LjEzAAAAAAAAAAAAAAAAJAAAAAAAAAAAAYZNIGPkAAAAAAAAAAAAAAAAAAAA');
         silent.play().then(() => {
             audioUnlocked = true;
-            console.log('[jarvis] Audio unlocked');
         }).catch(() => {});
     }
 }
@@ -25,10 +29,9 @@ document.addEventListener('keydown', unlockAudio, { once: false });
 function connect() {
     ws = new WebSocket(`ws://${location.host}/ws`);
     ws.onopen = () => {
-        console.log('[jarvis] WebSocket connected');
-        status.textContent = 'Klicke einmal irgendwo, dann spricht Jarvis.';
+        status.textContent = 'Verbunden — klicke den Orb zum Sprechen';
         setOrbState('thinking');
-        ws.send(JSON.stringify({ text: 'Jarvis activate' }));
+        ws.send(JSON.stringify({ type: 'text', text: 'Jarvis activate' }));
     };
     ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
@@ -38,8 +41,11 @@ function connect() {
                 queueAudio(data.audio);
             } else {
                 setOrbState('idle');
-                setTimeout(startListening, 500);
             }
+        } else if (data.type === 'transcript') {
+            addTranscript('user', data.text);
+            setOrbState('thinking');
+            status.textContent = 'Jarvis denkt nach...';
         } else if (data.type === 'status') {
             status.textContent = data.text;
         }
@@ -58,18 +64,13 @@ function queueAudio(base64Audio) {
 function playNext() {
     if (audioQueue.length === 0) {
         isPlaying = false;
-        setOrbState('listening');
-        status.textContent = '';
-        setTimeout(startListening, 500);
+        setOrbState('idle');
+        status.textContent = 'Klicke den Orb zum Sprechen';
         return;
     }
     isPlaying = true;
     setOrbState('speaking');
     status.textContent = '';
-    if (isListening) {
-        recognition.stop();
-        isListening = false;
-    }
 
     const b64 = audioQueue.shift();
     const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
@@ -79,10 +80,8 @@ function playNext() {
     audio.onended = () => { URL.revokeObjectURL(url); playNext(); };
     audio.onerror = () => { URL.revokeObjectURL(url); playNext(); };
     audio.play().catch(err => {
-        console.warn('[jarvis] Autoplay blocked, waiting for click...');
         status.textContent = 'Klicke irgendwo damit Jarvis sprechen kann.';
         setOrbState('idle');
-        // Wait for click then retry
         document.addEventListener('click', function retry() {
             document.removeEventListener('click', retry);
             audio.play().then(() => {
@@ -93,64 +92,60 @@ function playNext() {
     });
 }
 
-// Speech Recognition
-const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-let recognition;
-let isListening = false;
-
-if (SpeechRecognition) {
-    recognition = new SpeechRecognition();
-    recognition.lang = 'de-DE';
-    recognition.continuous = true;
-    recognition.interimResults = false;
-
-    recognition.onresult = (event) => {
-        const last = event.results[event.results.length - 1];
-        if (last.isFinal) {
-            const text = last[0].transcript.trim();
-            if (text) {
-                addTranscript('user', text);
-                setOrbState('thinking');
-                status.textContent = 'Jarvis denkt nach...';
-                ws.send(JSON.stringify({ text }));
-            }
-        }
-    };
-
-    recognition.onend = () => {
-        isListening = false;
-        if (!isPlaying) setTimeout(startListening, 300);
-    };
-
-    recognition.onerror = (event) => {
-        isListening = false;
-        if (event.error === 'no-speech' || event.error === 'aborted') {
-            if (!isPlaying) setTimeout(startListening, 300);
-        } else {
-            setTimeout(startListening, 1000);
-        }
-    };
-}
-
-function startListening() {
-    if (isPlaying) return;
+// Mic recording via MediaRecorder
+async function startRecording() {
     try {
-        recognition.start();
-        isListening = true;
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+        audioChunks = [];
+
+        mediaRecorder.ondataavailable = (e) => {
+            if (e.data.size > 0) audioChunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = async () => {
+            stream.getTracks().forEach(t => t.stop());
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            if (blob.size < 1000) {
+                status.textContent = 'Zu kurz — nochmal versuchen';
+                setOrbState('idle');
+                return;
+            }
+            setOrbState('thinking');
+            status.textContent = 'Whisper transkribiert...';
+
+            const reader = new FileReader();
+            reader.onload = () => {
+                const base64 = reader.result.split(',')[1];
+                ws.send(JSON.stringify({ type: 'audio', audio: base64 }));
+            };
+            reader.readAsDataURL(blob);
+        };
+
+        mediaRecorder.start();
+        isRecording = true;
         setOrbState('listening');
-        status.textContent = '';
-    } catch(e) {}
+        status.textContent = '🔴 Aufnahme — sprechen Sie, dann klicken Sie erneut';
+    } catch (err) {
+        status.textContent = '⚠️ Mikrofon blockiert: ' + err.message;
+        setOrbState('idle');
+    }
 }
 
+function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        isRecording = false;
+    }
+}
+
+// Orb click = toggle recording
 orb.addEventListener('click', () => {
     if (isPlaying) return;
-    if (isListening) {
-        recognition.stop();
-        isListening = false;
-        setOrbState('idle');
-        status.textContent = 'Pausiert. Klicke zum Fortsetzen.';
+    if (isRecording) {
+        stopRecording();
     } else {
-        startListening();
+        startRecording();
     }
 });
 
@@ -163,5 +158,18 @@ function addTranscript(role, text) {
     transcript.appendChild(div);
     transcript.scrollTop = transcript.scrollHeight;
 }
+
+// Text input fallback
+const textInput = document.getElementById('text-input');
+textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && textInput.value.trim()) {
+        const text = textInput.value.trim();
+        textInput.value = '';
+        addTranscript('user', text);
+        setOrbState('thinking');
+        status.textContent = 'Jarvis denkt nach...';
+        ws.send(JSON.stringify({ type: 'text', text }));
+    }
+});
 
 connect();
