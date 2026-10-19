@@ -24,7 +24,19 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
 with open(CONFIG_PATH, "r") as f:
     config = json.load(f)
 
-ANTHROPIC_API_KEY = config["anthropic_api_key"]
+# LLM-Anbieter: "ollama" oder "anthropic". Kein automatischer Fallback —
+# gewechselt wird ausschliesslich ueber llm_provider in der config.json.
+LLM_PROVIDER = config.get("llm_provider", "anthropic")
+OLLAMA_URL = config.get("ollama_url", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = config.get("ollama_model", "gemma4:e4b")
+OLLAMA_TIMEOUT = float(config.get("ollama_timeout", 120))
+ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
+if LLM_PROVIDER not in ("ollama", "anthropic"):
+    raise SystemExit(f"[jarvis] Unbekannter llm_provider '{LLM_PROVIDER}' — erlaubt: ollama, anthropic")
+
+SERVER_HOST = config.get("server_host", "127.0.0.1")
+SERVER_PORT = int(config.get("server_port", 8340))
+
 ELEVENLABS_API_KEY = config["elevenlabs_api_key"]
 ELEVENLABS_VOICE_ID = config.get("elevenlabs_voice_id", "rDmv3mOhK6TnhYWckFaD")
 USER_NAME = config.get("user_name", "Gottfried")
@@ -36,8 +48,53 @@ VAULT_PATH = config.get("obsidian_vault_path", "")
 VAULT_CONTEXTS = config.get("vault_contexts", {})
 DEFAULT_CONTEXT = config.get("default_context", "auryx")
 
-ai = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+# Anthropic-Client nur, wenn er der aktive Anbieter ist (Key wird sonst nicht gelesen).
+ai = anthropic.AsyncAnthropic(api_key=config["anthropic_api_key"]) if LLM_PROVIDER == "anthropic" else None
 http = httpx.AsyncClient(timeout=30)
+
+
+class LLMError(Exception):
+    """Sprachmodell nicht erreichbar oder fehlerhafte Antwort."""
+
+
+async def llm_chat(system: str, messages: list, max_tokens: int, image_png_b64: str = None) -> str:
+    """Einziger Weg zum Sprachmodell. Anbieter kommt aus LLM_PROVIDER, kein Fallback."""
+    if LLM_PROVIDER == "ollama":
+        msgs = ([{"role": "system", "content": system}] if system else []) + [dict(m) for m in messages]
+        if image_png_b64:
+            msgs[-1]["images"] = [image_png_b64]
+        try:
+            resp = await http.post(f"{OLLAMA_URL}/api/chat", json={
+                "model": OLLAMA_MODEL,
+                "messages": msgs,
+                "stream": False,
+                "think": False,
+                "options": {"num_predict": max_tokens},
+            }, timeout=OLLAMA_TIMEOUT)
+        except httpx.ConnectError:
+            raise LLMError(f"Ollama ist unter {OLLAMA_URL} nicht erreichbar. Laeuft die Ollama-App?")
+        except httpx.TimeoutException:
+            raise LLMError(f"Ollama hat nach {OLLAMA_TIMEOUT:.0f} Sekunden nicht geantwortet.")
+        if resp.status_code != 200:
+            raise LLMError(f"Ollama meldet Fehler {resp.status_code}: {resp.text[:200]}")
+        content = resp.json().get("message", {}).get("content", "").strip()
+        if not content:
+            raise LLMError(f"Ollama hat eine leere Antwort geliefert (Modell {OLLAMA_MODEL}).")
+        return content
+
+    if image_png_b64:
+        messages = messages[:-1] + [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_png_b64}},
+            {"type": "text", "text": messages[-1]["content"]},
+        ]}]
+    kwargs = {"system": system} if system else {}
+    try:
+        response = await ai.messages.create(
+            model=ANTHROPIC_MODEL, max_tokens=max_tokens, messages=messages, **kwargs
+        )
+    except anthropic.APIError as e:
+        raise LLMError(f"Anthropic-Fehler: {e}")
+    return response.content[0].text
 
 print("[jarvis] Whisper-Modell laden...", flush=True)
 whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
@@ -261,7 +318,7 @@ async def execute_action(action: dict, context: str = None) -> str:
         return f"Geoeffnet: {p}"
 
     elif t == "SCREEN":
-        return await screen_capture.describe_screen(ai)
+        return await screen_capture.describe_screen(llm_chat)
 
     elif t == "NEWS":
         result = await browser_tools.fetch_news()
@@ -312,13 +369,19 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
     history = state["history"][-16:]
 
     # LLM call mit kontext-bewusstem System-Prompt
-    response = await ai.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=400,
-        system=get_system_prompt(context),
-        messages=history,
-    )
-    reply = response.content[0].text
+    try:
+        reply = await llm_chat(get_system_prompt(context), history, max_tokens=400)
+    except LLMError as e:
+        print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
+        state["history"].pop()  # unbeantwortete Frage nicht im Verlauf lassen
+        error_text = f"Mein Sprachmodell ist nicht verfuegbar, {USER_ADDRESS}. {e}"
+        audio = await synthesize_speech(error_text)
+        await ws.send_json({
+            "type": "response",
+            "text": error_text,
+            "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
+        })
+        return
     print(f"  LLM raw: {reply[:200]}", flush=True)
     spoken_text, action = extract_action(reply)
 
@@ -360,15 +423,19 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
             return
 
         # SEARCH, BROWSE, SCREEN — summarize results
-        if action_result and "fehlgeschlagen" not in action_result:
-            summary_resp = await ai.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=250,
-                system=f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 3 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
-                messages=[{"role": "user", "content": f"Fasse zusammen:\n\n{action_result}"}],
-            )
-            summary = summary_resp.content[0].text
-            summary, _ = extract_action(summary)
+        if action_result and "fehlgeschlagen" not in action_result and not action_result.startswith("Fehler:"):
+            try:
+                summary = await llm_chat(
+                    f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 3 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
+                    [{"role": "user", "content": f"Fasse zusammen:\n\n{action_result}"}],
+                    max_tokens=250,
+                )
+                summary, _ = extract_action(summary)
+            except LLMError as e:
+                print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
+                summary = f"Mein Sprachmodell ist nicht verfuegbar, {USER_ADDRESS}. {e}"
+        elif action_result.startswith("Fehler:"):
+            summary = f"Das hat nicht funktioniert, {USER_ADDRESS}. {action_result}"
         else:
             summary = f"Das hat leider nicht funktioniert, {USER_ADDRESS}."
 
@@ -444,6 +511,7 @@ if __name__ == "__main__":
     import uvicorn
     print("=" * 50, flush=True)
     print("  J.A.R.V.I.S. V2 Server", flush=True)
-    print(f"  http://localhost:8340", flush=True)
+    print(f"  http://{SERVER_HOST}:{SERVER_PORT}", flush=True)
+    print(f"  LLM: {LLM_PROVIDER}" + (f" ({OLLAMA_MODEL} @ {OLLAMA_URL})" if LLM_PROVIDER == "ollama" else f" ({ANTHROPIC_MODEL})"), flush=True)
     print("=" * 50, flush=True)
-    uvicorn.run(app, host="0.0.0.0", port=8340)
+    uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT)
