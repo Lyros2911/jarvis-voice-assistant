@@ -15,9 +15,13 @@ import time
 import anthropic
 import httpx
 from faster_whisper import WhisperModel
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from urllib.parse import parse_qs
+
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+
+from access import COOKIE_MAX_AGE, COOKIE_NAME, LOGIN_PAGE, AccessGuard, load_env
 
 # Load config
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
@@ -36,6 +40,12 @@ if LLM_PROVIDER not in ("ollama", "anthropic"):
 
 SERVER_HOST = config.get("server_host", "127.0.0.1")
 SERVER_PORT = int(config.get("server_port", 8340))
+
+# Zugriffsschutz: IP-Allowlist + Token aus .env (chmod 600), danach HttpOnly-Cookie
+ALLOWED_NETWORKS = config.get("allowed_networks", ["127.0.0.1/32"])
+_env = load_env(os.path.join(os.path.dirname(__file__), ".env"))
+guard = AccessGuard(_env.get("JARVIS_ACCESS_TOKEN", ""), ALLOWED_NETWORKS)
+del _env
 
 ELEVENLABS_API_KEY = config["elevenlabs_api_key"]
 ELEVENLABS_VOICE_ID = config.get("elevenlabs_voice_id", "rDmv3mOhK6TnhYWckFaD")
@@ -109,7 +119,42 @@ if vaults and DEFAULT_CONTEXT in vaults.list_contexts():
 else:
     vault = VaultIndex(VAULT_PATH)
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def access_control(request: Request, call_next):
+    client = request.client.host if request.client else None
+    if not guard.ip_allowed(client):
+        print(f"[access] HTTP abgelehnt (IP {client}): {request.url.path}", flush=True)
+        return PlainTextResponse("Forbidden", status_code=403)
+    if request.url.path == "/login" or guard.cookie_valid(request.cookies.get(COOKIE_NAME)):
+        return await call_next(request)
+    if request.method == "GET" and request.url.path == "/":
+        return RedirectResponse("/login", status_code=303)
+    return PlainTextResponse("Unauthorized", status_code=401)
+
+
+@app.get("/login")
+async def login_form():
+    return HTMLResponse(LOGIN_PAGE.format(error=""))
+
+
+@app.post("/login")
+async def login(request: Request):
+    body = await request.body()
+    if len(body) > 4096:
+        return PlainTextResponse("Payload too large", status_code=413)
+    token = parse_qs(body.decode("utf-8", "replace")).get("token", [""])[0]
+    if not guard.check_token(token):
+        print(f"[access] Anmeldung fehlgeschlagen von {request.client.host}", flush=True)
+        await asyncio.sleep(1)
+        return HTMLResponse(LOGIN_PAGE.format(error="Token falsch."), status_code=401)
+    print(f"[access] Anmeldung erfolgreich von {request.client.host}", flush=True)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(COOKIE_NAME, guard.issue_cookie(), max_age=COOKIE_MAX_AGE,
+                    httponly=True, samesite="strict", path="/")
+    return resp
 
 import browser_tools
 import screen_capture
@@ -467,6 +512,22 @@ async def transcribe_audio(audio_base64: str) -> str:
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    # Gleiche Regeln wie HTTP + Origin-Pruefung gegen Cross-Site-WebSocket-Zugriffe
+    client = ws.client.host if ws.client else None
+    host = ws.headers.get("host", "")
+    origin = ws.headers.get("origin", "")
+    if not guard.ip_allowed(client):
+        reason = "IP"
+    elif not guard.cookie_valid(ws.cookies.get(COOKIE_NAME)):
+        reason = "Cookie"
+    elif origin not in (f"http://{host}", f"https://{host}"):
+        reason = "Origin"
+    else:
+        reason = None
+    if reason:
+        print(f"[access] WebSocket abgelehnt ({reason}) von {client}", flush=True)
+        await ws.close(code=1008)
+        return
     await ws.accept()
     session_id = str(id(ws))
     print(f"[jarvis] Client connected", flush=True)
@@ -514,4 +575,6 @@ if __name__ == "__main__":
     print(f"  http://{SERVER_HOST}:{SERVER_PORT}", flush=True)
     print(f"  LLM: {LLM_PROVIDER}" + (f" ({OLLAMA_MODEL} @ {OLLAMA_URL})" if LLM_PROVIDER == "ollama" else f" ({ANTHROPIC_MODEL})"), flush=True)
     print("=" * 50, flush=True)
-    uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT)
+    # access_log aus: uvicorn wuerde Query-Strings (und damit versehentlich mitgeschickte Tokens)
+    # protokollieren. Sicherheitsrelevante Ereignisse loggt access_control mit [access].
+    uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT, access_log=False)

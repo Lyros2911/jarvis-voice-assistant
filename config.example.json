@@ -4,6 +4,7 @@
   "ollama_model": "gemma4:e4b",
   "server_host": "127.0.0.1",
   "server_port": 8340,
+  "allowed_networks": ["127.0.0.1/32"],
   "anthropic_api_key": "YOUR_ANTHROPIC_API_KEY",
   "elevenlabs_api_key": "YOUR_ELEVENLABS_API_KEY",
   "elevenlabs_voice_id": "YOUR_VOICE_ID",

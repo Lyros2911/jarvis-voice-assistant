@@ -50,8 +50,13 @@ function connect() {
             status.textContent = data.text;
         }
     };
-    ws.onclose = () => {
+    ws.onclose = async () => {
         status.textContent = 'Verbindung verloren...';
+        // Abgelaufene/fehlende Anmeldung: zur Login-Seite statt Endlos-Reconnect
+        try {
+            const r = await fetch('/static/style.css', { cache: 'no-store' });
+            if (r.status === 401) { location.href = '/login'; return; }
+        } catch (e) { /* Server nicht erreichbar — weiter versuchen */ }
         setTimeout(connect, 3000);
     };
 }

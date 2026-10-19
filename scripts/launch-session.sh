@@ -10,6 +10,7 @@ VENV_PYTHON="$PROJECT_DIR/.venv/bin/python"
 # Read config
 YOUTUBE_URL=$(jq -r '.youtube_track // empty' "$CONFIG_PATH")
 BROWSER_URLS=$(jq -r '.browser_urls[]? // empty' "$CONFIG_PATH" 2>/dev/null)
+JARVIS_URL="http://$(jq -r '.server_host // "127.0.0.1"' "$CONFIG_PATH"):$(jq -r '.server_port // 8340' "$CONFIG_PATH")"
 
 # 1. Start server in background
 cd "$PROJECT_DIR"
@@ -19,14 +20,14 @@ echo "[jarvis] Server started (PID $SERVER_PID)"
 
 # 2. Wait for server to be ready
 for i in $(seq 1 15); do
-    if curl -s http://localhost:8340 > /dev/null 2>&1; then
+    if curl -s "$JARVIS_URL" > /dev/null 2>&1; then
         break
     fi
     sleep 1
 done
 
 # 3. Open Chrome with Jarvis UI
-open -a "Google Chrome" "http://localhost:8340"
+open -a "Google Chrome" "$JARVIS_URL"
 
 # 4. Open configured URLs
 if [ -n "$BROWSER_URLS" ]; then
