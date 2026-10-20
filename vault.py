@@ -8,8 +8,10 @@ import re
 
 
 class VaultIndex:
-    def __init__(self, vault_path: str):
+    def __init__(self, vault_path: str, exclude: list[str] | None = None):
         self.vault_path = vault_path
+        # Relativ zum Vault-Root: Ordner oder Dateien, die nie indexiert werden (z.B. "10_AURYX")
+        self.exclude = {os.path.normpath(e) for e in (exclude or [])}
         self.files: list[dict] = []
         self._build_index()
 
@@ -19,12 +21,16 @@ class VaultIndex:
             return
 
         for root, dirs, files in os.walk(self.vault_path):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            rel_root = os.path.relpath(root, self.vault_path)
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and os.path.normpath(os.path.join(rel_root, d)) not in self.exclude]
             for fname in files:
                 if not fname.endswith(".md"):
                     continue
                 fpath = os.path.join(root, fname)
                 rel = os.path.relpath(fpath, self.vault_path)
+                if os.path.normpath(rel) in self.exclude:
+                    continue
                 try:
                     with open(fpath, "r", encoding="utf-8") as f:
                         content = f.read()
@@ -115,7 +121,7 @@ class MultiVaultRegistry:
     def __init__(self, contexts: dict):
         # contexts = {"auryx": {"vault_path": "...", "label": "..."}, "aigg": {...}}
         self.indices: dict[str, VaultIndex] = {
-            name: VaultIndex(cfg["vault_path"])
+            name: VaultIndex(cfg["vault_path"], cfg.get("exclude", []))
             for name, cfg in contexts.items()
         }
         self.labels: dict[str, str] = {

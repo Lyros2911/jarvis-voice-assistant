@@ -181,6 +181,9 @@ vaults = MultiVaultRegistry(VAULT_CONTEXTS) if VAULT_CONTEXTS else None
 # (kein Doppel-Index) — Fallback nur falls keine Contexts konfiguriert sind.
 if vaults and DEFAULT_CONTEXT in vaults.list_contexts():
     vault = vaults.indices[DEFAULT_CONTEXT]
+elif vaults:
+    # Registry aktiv, aber Default-Kontext fehlt: kein ungefilterter Legacy-Vault als Hintertuer
+    vault = VaultIndex("")
 else:
     vault = VaultIndex(VAULT_PATH)
 
@@ -290,10 +293,11 @@ def classify_context(user_text: str, session_state: dict) -> tuple[str, str]:
 
     Returns: (context, reason) — reason in {"prefix", "sticky", "default"}
     """
+    known = vaults.list_contexts() if vaults else []
     m = CONTEXT_PREFIX.match(user_text.strip())
-    if m:
+    if m and m.group(1).lower() in known:
         return m.group(1).lower(), "prefix"
-    if session_state.get("context"):
+    if session_state.get("context") in known:
         return session_state["context"], "sticky"
     return DEFAULT_CONTEXT, "default"
 
@@ -498,7 +502,8 @@ async def execute_action(action: dict, context: str = None) -> str:
         # Strenge Pfad-Isolation: vaults.search() ist hart an den aktiven Kontext gebunden.
         # Es gibt keinen Codepfad, der den anderen Vault sehen kann.
         if vaults and context and context in vaults.list_contexts():
-            results = vaults.search(p, context=context)
+            # Klein halten: jeder Zeichenblock muss auf der CPU erst verarbeitet werden (~3 Zeichen/Token)
+            results = vaults.search(p, context=context, max_results=3, max_chars=2500)
         else:
             # Legacy-Fallback
             results = vault.search(p)
