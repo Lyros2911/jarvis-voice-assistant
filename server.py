@@ -13,6 +13,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextlib import asynccontextmanager
 
 import anthropic
 import httpx
@@ -171,6 +172,36 @@ async def llm_stream(system: str, messages: list, max_tokens: int):
     except anthropic.APIError as e:
         raise LLMError(f"Anthropic-Fehler: {e}")
 
+async def warm_up():
+    """Laedt das Modell und rechnet den Systemprompt des Default-Kontexts einmal vor.
+    Die erste echte Anfrage findet ihn dann im Prompt-Cache, statt ihn kalt zu verarbeiten."""
+    if LLM_PROVIDER != "ollama":
+        return
+    t0 = time.perf_counter()
+    try:
+        resp = await http.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": OLLAMA_MODEL,
+            "messages": [{"role": "system", "content": get_system_prompt(DEFAULT_CONTEXT)}],
+            "stream": False,
+            "think": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {"num_predict": 1},
+        }, timeout=OLLAMA_TIMEOUT)
+        data = resp.json() if resp.status_code == 200 else {}
+        print(f"[jarvis] Vorwaermen: HTTP {resp.status_code}, prompt {data.get('prompt_eval_count', 0)} Tok in "
+              f"{data.get('prompt_eval_duration', 0) / 1e9:.1f} s, gesamt {time.perf_counter() - t0:.1f} s", flush=True)
+    except (httpx.HTTPError, ValueError) as e:
+        # Kein Abbruch: ohne Vorwaermen ist nur die erste Antwort langsamer
+        print(f"[jarvis] Vorwaermen fehlgeschlagen: {type(e).__name__}: {e}", flush=True)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(warm_up())
+    yield
+    task.cancel()
+
+
 print("[jarvis] Whisper-Modell laden...", flush=True)
 whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
 print("[jarvis] Whisper bereit.", flush=True)
@@ -187,7 +218,7 @@ elif vaults:
 else:
     vault = VaultIndex(VAULT_PATH)
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 @app.middleware("http")
