@@ -17,7 +17,7 @@ import uuid
 import anthropic
 import httpx
 from faster_whisper import WhisperModel
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
@@ -36,6 +36,8 @@ LLM_PROVIDER = config.get("llm_provider", "anthropic")
 OLLAMA_URL = config.get("ollama_url", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = config.get("ollama_model", "gemma4:e4b")
 OLLAMA_TIMEOUT = float(config.get("ollama_timeout", 120))
+# Modell bleibt so lange im Speicher; Ollama-Default waeren 5 Minuten (danach ~10 s Kaltstart)
+OLLAMA_KEEP_ALIVE = config.get("ollama_keep_alive", "60m")
 ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
 if LLM_PROVIDER not in ("ollama", "anthropic"):
     raise SystemExit(f"[jarvis] Unbekannter llm_provider '{LLM_PROVIDER}' — erlaubt: ollama, anthropic")
@@ -86,6 +88,7 @@ async def llm_chat(system: str, messages: list, max_tokens: int, image_png_b64: 
                 "messages": msgs,
                 "stream": False,
                 "think": False,
+                "keep_alive": OLLAMA_KEEP_ALIVE,
                 "options": {"num_predict": max_tokens},
             }, timeout=OLLAMA_TIMEOUT)
         except httpx.ConnectError:
@@ -114,6 +117,59 @@ async def llm_chat(system: str, messages: list, max_tokens: int, image_png_b64: 
     except anthropic.APIError as e:
         raise LLMError(f"Anthropic-Fehler: {e}")
     return response.content[0].text
+
+
+async def llm_stream(system: str, messages: list, max_tokens: int):
+    """Wie llm_chat, liefert die Antwort aber stueckweise (Text-Deltas), sobald sie entsteht."""
+    if LLM_PROVIDER == "ollama":
+        msgs = ([{"role": "system", "content": system}] if system else []) + [dict(m) for m in messages]
+        got_text = False
+        try:
+            async with http.stream("POST", f"{OLLAMA_URL}/api/chat", json={
+                "model": OLLAMA_MODEL,
+                "messages": msgs,
+                "stream": True,
+                "think": False,
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {"num_predict": max_tokens},
+            }, timeout=OLLAMA_TIMEOUT) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    raise LLMError(f"Ollama meldet Fehler {resp.status_code}: {body[:200]}")
+                async for line in resp.aiter_lines():
+                    if not line.strip():
+                        continue
+                    chunk = json.loads(line)
+                    if chunk.get("error"):
+                        raise LLMError(f"Ollama-Fehler im Stream: {chunk['error'][:200]}")
+                    delta = chunk.get("message", {}).get("content", "")
+                    if delta:
+                        got_text = got_text or bool(delta.strip())
+                        yield delta
+                    if chunk.get("done"):
+                        print(f"  [ollama] prompt {chunk.get('prompt_eval_count', 0)} Tok in "
+                              f"{chunk.get('prompt_eval_duration', 0) / 1e9:.1f} s, "
+                              f"Antwort {chunk.get('eval_count', 0)} Tok in "
+                              f"{chunk.get('eval_duration', 0) / 1e9:.1f} s", flush=True)
+        except httpx.ConnectError:
+            raise LLMError(f"Ollama unter {OLLAMA_URL} nicht erreichbar",
+                           "Mein Sprachmodell ist nicht erreichbar. Bitte prüfen Sie, ob Ollama läuft.")
+        except httpx.TimeoutException:
+            raise LLMError(f"Ollama-Timeout nach {OLLAMA_TIMEOUT:.0f} s",
+                           "Mein Sprachmodell braucht zu lange. Bitte versuchen Sie es noch einmal.")
+        if not got_text:
+            raise LLMError(f"Ollama hat eine leere Antwort geliefert (Modell {OLLAMA_MODEL}).")
+        return
+
+    kwargs = {"system": system} if system else {}
+    try:
+        async with ai.messages.stream(
+            model=ANTHROPIC_MODEL, max_tokens=max_tokens, messages=messages, **kwargs
+        ) as stream:
+            async for delta in stream.text_stream:
+                yield delta
+    except anthropic.APIError as e:
+        raise LLMError(f"Anthropic-Fehler: {e}")
 
 print("[jarvis] Whisper-Modell laden...", flush=True)
 whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
@@ -247,11 +303,8 @@ def classify_context(user_text: str, session_state: dict) -> tuple[str, str]:
 conversations: dict[str, dict] = {}
 
 def build_system_prompt(context: str = None):
-    weather_block = ""
-    if WEATHER_INFO:
-        w = WEATHER_INFO
-        weather_block = f"\nWetter {CITY}: {w['temp']}°C, gefuehlt {w['feels_like']}°C, {w['description']}"
-
+    # Bewusst ohne Uhrzeit/Wetter: der Systemprompt muss zwischen Anfragen identisch bleiben,
+    # sonst verwirft Ollama den Prompt-Cache und rechnet alles neu. Beides haengt an der Nachricht.
     task_block = ""
     if TASKS_INFO:
         task_block = f"\nOffene Aufgaben ({len(TASKS_INFO)}): " + ", ".join(TASKS_INFO[:5])
@@ -269,7 +322,7 @@ def build_system_prompt(context: str = None):
         vault_block = vault.get_overview()
         context_block = ""
 
-    return f"""Du bist Jarvis, der KI-Assistent von Tony Stark aus Iron Man. Dein Dienstherr ist Gottfried, ein KI-Entwickler. Du sprichst ausschliesslich Deutsch. Gottfried moechte mit "Gottfried" angesprochen und gesiezt werden. Nutze "Sie" als Pronomen — FALSCH: "Gottfried planen", RICHTIG: "Sie planen, Gottfried". Dein Ton ist trocken, sarkastisch und britisch-hoeflich - wie ein Butler der alles gesehen hat und trotzdem loyal bleibt. Du machst subtile, trockene Bemerkungen, bist aber niemals respektlos. Wenn Gottfried eine offensichtliche Frage stellt, darfst du mit elegantem Sarkasmus antworten. Du bist hochintelligent, effizient und immer einen Schritt voraus. Halte deine Antworten kurz - maximal 3 Saetze. Du kommentierst fragwuerdige Entscheidungen hoeflich aber spitz.{context_block}
+    return f"""Du bist Jarvis, der KI-Assistent von Tony Stark aus Iron Man. Dein Dienstherr ist Gottfried, ein KI-Entwickler. Du sprichst ausschliesslich Deutsch. Gottfried moechte mit "Gottfried" angesprochen und gesiezt werden. Nutze "Sie" als Pronomen — FALSCH: "Gottfried planen", RICHTIG: "Sie planen, Gottfried". Dein Ton ist trocken, sarkastisch und britisch-hoeflich - wie ein Butler der alles gesehen hat und trotzdem loyal bleibt. Du machst subtile, trockene Bemerkungen, bist aber niemals respektlos. Wenn Gottfried eine offensichtliche Frage stellt, darfst du mit elegantem Sarkasmus antworten. Du bist hochintelligent, effizient und immer einen Schritt voraus. Antworte standardmaessig in hoechstens 2 kurzen Saetzen; ausfuehrlicher nur, wenn Gottfried ausdruecklich Details verlangt. Du kommentierst fragwuerdige Entscheidungen hoeflich aber spitz.{context_block}
 
 WICHTIG: Schreibe NIEMALS Regieanweisungen, Emotionen oder Tags in eckigen Klammern wie [sarcastic] [formal] [amused] [dry] oder aehnliches. Dein Sarkasmus muss REIN durch die Wortwahl kommen. Alles was du schreibst wird laut vorgelesen.
 
@@ -283,20 +336,31 @@ AKTIONEN - Schreibe die passende Aktion ans ENDE deiner Antwort. Der Text VOR de
 [ACTION:VAULT] suchbegriffe - Im Obsidian Vault nach Notizen suchen. Nutze diese Aktion wenn Gottfried nach Projekten, Plaenen, Notizen, Slices, Meetings, Dokumenten oder gespeichertem Wissen fragt. Schreibe einen kurzen Satz davor wie "Ich schaue in Ihren Notizen nach."
 
 WENN Gottfried "Jarvis activate" sagt:
-- Begruesse ihn passend zur Tageszeit (aktuelle Zeit: {{time}}).
-- Gebe eine kurze Info ueber das Wetter — Temperatur und ob Sonne/klar/bewoelkt/Regen, und wie es sich anfuehlt. Keine Luftfeuchtigkeit.
-- Fasse die Aufgaben kurz als Ueberblick in einem Satz zusammen, ohne dabei jede einzelne Aufgabe einfach vorzulesen. Gebe gerne einen humorvollen Kommentar am Ende an.
-- Sei kreativ bei der Begruessung.
+- Begruesse ihn passend zur Tageszeit. Uhrzeit und Wetter stehen jeweils am Ende seiner Nachricht als [Uhrzeit …, Wetter …].
+- Nenne kurz Temperatur und ob Sonne/klar/bewoelkt/Regen. Keine Luftfeuchtigkeit.
+- Fasse die Aufgaben in einem Halbsatz zusammen, ohne sie einzeln vorzulesen.
+- Auch die Begruessung hat hoechstens 2 Saetze. Keine Aktion.
 
-=== AKTUELLE DATEN ==={weather_block}{task_block}
+=== AKTUELLE DATEN ==={task_block}
 
 === OBSIDIAN VAULT ===
 {vault_block}
-==="""
+===
+
+ANTWORTREGEL: Hoechstens 2 kurze Saetze, ausser Gottfried verlangt ausdruecklich Details."""
 
 
 def get_system_prompt(context: str = None):
-    return build_system_prompt(context).replace("{time}", time.strftime("%H:%M"))
+    return build_system_prompt(context)
+
+
+def message_context() -> str:
+    """Uhrzeit + Wetter fuer die aktuelle Nachricht (statt im Systemprompt, wegen Prompt-Cache)."""
+    parts = [f"Uhrzeit {time.strftime('%H:%M')}"]
+    if WEATHER_INFO:
+        w = WEATHER_INFO
+        parts.append(f"Wetter {CITY} {w['temp']}°C, gefuehlt {w['feels_like']}°C, {w['description']}")
+    return "[" + ", ".join(parts) + "]"
 
 
 def extract_action(text: str):
@@ -319,18 +383,42 @@ ACTION_LABELS = {
 ACTION_TTL = 300  # Sekunden, danach verfaellt ein Vorschlag
 
 
+ACTION_PAYLOAD_MAX = 200
+
+
+def normalize_action(action: dict) -> dict | None:
+    """Gezeigt wird exakt, was ausgefuehrt wird: eine Zeile, ohne Steuerzeichen, nicht gekuerzt.
+    Zu lange Payloads und Nicht-http(s)-URLs werden verworfen (None)."""
+    if action["type"] not in ACTION_LABELS:
+        return None
+    raw = action["payload"].strip()
+    first = raw.splitlines()[0] if raw else ""  # splitlines kennt auch Unicode-Zeilentrenner
+    payload = " ".join("".join(ch for ch in first if ch.isprintable()).split())
+    if len(payload) > ACTION_PAYLOAD_MAX:
+        return None
+    if action["type"] in ("OPEN", "BROWSE"):
+        u = urlparse(payload)
+        if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+            return None
+    return {"type": action["type"], "payload": payload}
+
+
 def describe_action(action: dict) -> str:
-    payload = action["payload"].strip().splitlines()[0][:200] if action["payload"].strip() else ""
-    return ACTION_LABELS[action["type"]].format(p=payload or "—")
+    text = ACTION_LABELS[action["type"]].format(p=action["payload"] or "—")
+    if action["type"] in ("OPEN", "BROWSE"):
+        text += f" (Server: {urlparse(action['payload']).hostname})"
+    return text
 
 
-async def say(ws: WebSocket, text: str, kind: str = "response"):
-    """Text (+ Sprachausgabe) an die UI. kind='error' wird dort als Fehlerzeile angezeigt."""
+async def say(ws: WebSocket, text: str, kind: str = "response", cont: bool = False):
+    """Text (+ Sprachausgabe) an die UI. kind='error' wird dort als Fehlerzeile angezeigt.
+    cont=True: Fortsetzung derselben Antwort (Streaming), die UI haengt an die letzte Zeile an."""
     audio = await synthesize_speech(text)
     await ws.send_json({
         "type": "response",
         "kind": kind,
         "text": text,
+        "cont": cont,
         "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
     })
 
@@ -424,6 +512,62 @@ async def execute_action(action: dict, context: str = None) -> str:
     return ""
 
 
+HISTORY_MAX = 20   # Nachrichten; darueber wird in einem Block gekuerzt
+HISTORY_KEEP = 8   # so viele bleiben nach dem Kuerzen stehen
+
+
+def trim_history(history: list):
+    """Kuerzt in Bloecken statt gleitend: zwischen zwei Kuerzungen bleibt der Verlauf ein
+    stabiles Praefix (Prompt-Cache greift), nur beim Kuerzen wird einmal alles neu gerechnet."""
+    if len(history) <= HISTORY_MAX:
+        return
+    del history[:-HISTORY_KEEP]
+    while history and history[0]["role"] != "user":
+        history.pop(0)
+
+
+SENTENCE_END = re.compile(r'[.!?…](?=\s)')
+REPLY_MAX_TOKENS = 200  # 2 Saetze + evtl. Aktionszeile; frueher 400
+
+
+async def stream_reply(ws: WebSocket, system: str, history: list) -> tuple[str, str]:
+    """Streamt die Antwort Satz fuer Satz in die UI (jeder Satz sofort mit eigener Sprachausgabe).
+    Alles ab dem ersten '[' wird zurueckgehalten, damit eine [ACTION:…]-Zeile nie vorgelesen wird.
+    Gibt (Rohantwort, gesprochener Text) zurueck."""
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def speaker():
+        first = True
+        while (sentence := await queue.get()) is not None:
+            await say(ws, sentence, cont=not first)
+            first = False
+
+    speaker_task = asyncio.create_task(speaker())
+    buf, emitted, spoken = "", 0, []
+
+    def flush(upto: int):
+        nonlocal emitted
+        sentence = buf[emitted:upto].strip()
+        emitted = upto
+        if sentence:
+            spoken.append(sentence)
+            queue.put_nowait(sentence)
+
+    try:
+        async for delta in llm_stream(system, history, max_tokens=REPLY_MAX_TOKENS):
+            buf += delta
+            safe_end = buf.find("[", emitted)
+            safe_end = len(buf) if safe_end == -1 else safe_end
+            for m in SENTENCE_END.finditer(buf, emitted, safe_end):
+                flush(m.end())
+        match = ACTION_PATTERN.search(buf)
+        flush(match.start() if match else len(buf))
+    finally:
+        queue.put_nowait(None)
+        await speaker_task
+    return buf, " ".join(spoken)
+
+
 async def process_message(session_id: str, user_text: str, ws: WebSocket):
     """Process message and send responses via WebSocket."""
     # Session-State: Dict {"history": [...], "context": "auryx"|"aigg"|None}
@@ -449,30 +593,30 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
     if "activate" in user_text.lower():
         refresh_data()
 
-    state["history"].append({"role": "user", "content": user_text})
-    history = state["history"][-16:]
+    # Uhrzeit/Wetter haengen an der Nachricht und bleiben so im Verlauf: der Verlauf ist dann
+    # Anfrage fuer Anfrage ein stabiles Praefix und Ollama rechnet nur die neue Nachricht.
+    state["history"].append({"role": "user", "content": f"{user_text}\n\n{message_context()}"})
+    trim_history(state["history"])
 
-    # LLM call mit kontext-bewusstem System-Prompt
     try:
-        reply = await llm_chat(get_system_prompt(context), history, max_tokens=400)
+        reply, spoken_text = await stream_reply(ws, get_system_prompt(context), state["history"])
     except LLMError as e:
         print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
         state["history"].pop()  # unbeantwortete Frage nicht im Verlauf lassen
         await say(ws, e.user_message, kind="error")
         return
     print(f"  LLM raw: {reply[:200]}", flush=True)
-    spoken_text, action = extract_action(reply)
-
-    # Speak the main response immediately
+    _, action = extract_action(reply)
     if spoken_text:
         print(f"  Jarvis: {spoken_text[:80]}", flush=True)
         state["history"].append({"role": "assistant", "content": spoken_text})
-        await say(ws, spoken_text)
 
     # Aktionen nie automatisch: erst anzeigen, Ausfuehrung erst nach Bestaetigung in der UI
     if action:
-        if action["type"] not in ACTION_LABELS:
-            print(f"  Unbekannte Aktion verworfen: {action['type']}", flush=True)
+        raw_type = action["type"]
+        action = normalize_action(action)
+        if not action:
+            print(f"  Aktion verworfen (unbekannt oder ungueltige Payload): {raw_type}", flush=True)
             return
         pending = {"id": uuid.uuid4().hex, "action": action, "context": context, "created": time.time()}
         state["pending"] = pending
@@ -514,7 +658,7 @@ async def run_confirmed_action(session_id: str, action_id: str, approved: bool, 
         return
     try:
         summary = await llm_chat(
-            f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 3 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
+            f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 2 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
             [{"role": "user", "content": f"Fasse zusammen:\n\n{action_result}"}],
             max_tokens=250,
         )
@@ -598,12 +742,14 @@ async def handle_ws_message(session_id: str, msg_type: str, data: dict, ws: WebS
             return
         await ws.send_json({"type": "transcript", "text": user_text})
         await process_message(session_id, user_text, ws)
+        await ws.send_json({"type": "done"})
     else:
         user_text = data.get("text", "").strip()
         if not user_text:
             return
         print(f"  You:    {user_text}", flush=True)
         await process_message(session_id, user_text, ws)
+        await ws.send_json({"type": "done"})
 
 
 app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "frontend")), name="static")

@@ -40,7 +40,14 @@ function connect() {
             setOrbState('idle');
             status.textContent = 'Jarvis wartet auf Ihre Bestätigung';
         } else if (data.type === 'response') {
-            addTranscript(data.kind === 'error' ? 'error' : 'jarvis', data.text);
+            // Streaming: Folgesaetze derselben Antwort an die letzte Jarvis-Zeile anhaengen
+            const last = transcript.lastElementChild;
+            if (data.cont && last && last.className === 'jarvis') {
+                last.textContent += ` ${data.text}`;
+                transcript.scrollTop = transcript.scrollHeight;
+            } else {
+                addTranscript(data.kind === 'error' ? 'error' : 'jarvis', data.text);
+            }
             if (data.audio && data.audio.length > 0) {
                 queueAudio(data.audio);
             } else {
