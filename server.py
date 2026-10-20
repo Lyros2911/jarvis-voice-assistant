@@ -447,15 +447,12 @@ def describe_action(action: dict) -> str:
 
 async def say(ws: WebSocket, text: str, kind: str = "response", cont: bool = False):
     """Text (+ Sprachausgabe) an die UI. kind='error' wird dort als Fehlerzeile angezeigt.
-    cont=True: Fortsetzung derselben Antwort (Streaming), die UI haengt an die letzte Zeile an."""
+    cont=True: Fortsetzung derselben Antwort (Streaming), die UI haengt an die letzte Zeile an.
+    Der Text geht sofort raus, das Audio als eigene Nachricht danach — die Sprachsynthese
+    verzoegert so nicht mehr die Anzeige."""
+    await ws.send_json({"type": "response", "kind": kind, "text": text, "cont": cont})
     audio = await synthesize_speech(text)
-    await ws.send_json({
-        "type": "response",
-        "kind": kind,
-        "text": text,
-        "cont": cont,
-        "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
-    })
+    await ws.send_json({"type": "audio", "audio": base64.b64encode(audio).decode("utf-8") if audio else ""})
 
 
 async def synthesize_speech(text: str) -> bytes:

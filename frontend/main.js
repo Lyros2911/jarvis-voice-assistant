@@ -48,9 +48,11 @@ function connect() {
             } else {
                 addTranscript(data.kind === 'error' ? 'error' : 'jarvis', data.text);
             }
+        } else if (data.type === 'audio') {
+            // Audio kommt nach dem Text derselben Zeile; leer = Sprachausgabe fehlgeschlagen
             if (data.audio && data.audio.length > 0) {
                 queueAudio(data.audio);
-            } else {
+            } else if (!isPlaying) {
                 setOrbState('idle');
             }
         } else if (data.type === 'transcript') {
