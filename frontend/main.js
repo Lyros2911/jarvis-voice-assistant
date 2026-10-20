@@ -35,14 +35,19 @@ function connect() {
     };
     ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
-        if (data.type === 'response') {
-            addTranscript('jarvis', data.text);
+        if (data.type === 'confirm') {
+            addConfirm(data.id, data.text);
+            setOrbState('idle');
+            status.textContent = 'Jarvis wartet auf Ihre Bestätigung';
+        } else if (data.type === 'response') {
+            addTranscript(data.kind === 'error' ? 'error' : 'jarvis', data.text);
             if (data.audio && data.audio.length > 0) {
                 queueAudio(data.audio);
             } else {
                 setOrbState('idle');
             }
         } else if (data.type === 'transcript') {
+            expireConfirms();
             addTranscript('user', data.text);
             setOrbState('thinking');
             status.textContent = 'Jarvis denkt nach...';
@@ -99,6 +104,11 @@ function playNext() {
 
 // Mic recording via MediaRecorder
 async function startRecording() {
+    // Browser geben das Mikrofon nur ueber HTTPS/localhost frei
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        status.textContent = 'Mikrofon ist hier nicht verfügbar. Bitte unten tippen.';
+        return;
+    }
     try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
@@ -132,7 +142,8 @@ async function startRecording() {
         setOrbState('listening');
         status.textContent = '🔴 Aufnahme — sprechen Sie, dann klicken Sie erneut';
     } catch (err) {
-        status.textContent = '⚠️ Mikrofon blockiert: ' + err.message;
+        console.warn('Mikrofon-Fehler:', err);
+        status.textContent = 'Mikrofon ist blockiert. Bitte Zugriff erlauben oder unten tippen.';
         setOrbState('idle');
     }
 }
@@ -164,12 +175,54 @@ function addTranscript(role, text) {
     transcript.scrollTop = transcript.scrollHeight;
 }
 
+// Aktionsvorschlag: wird nur nach Klick auf "Ausführen" serverseitig ausgefuehrt
+function addConfirm(id, text) {
+    const card = document.createElement('div');
+    card.className = 'confirm';
+    const label = document.createElement('div');
+    label.textContent = `Jarvis möchte: ${text}`;
+    const buttons = document.createElement('div');
+    buttons.className = 'confirm-buttons';
+    const yes = document.createElement('button');
+    yes.textContent = 'Ausführen';
+    yes.className = 'yes';
+    const no = document.createElement('button');
+    no.textContent = 'Abbrechen';
+    const decide = (approve) => {
+        closeConfirm(card, approve ? 'Bestätigt — wird ausgeführt' : 'Abgebrochen');
+        if (approve) { setOrbState('thinking'); status.textContent = 'Jarvis arbeitet...'; }
+        ws.send(JSON.stringify({ type: 'confirm', id, approve }));
+    };
+    yes.addEventListener('click', () => decide(true));
+    no.addEventListener('click', () => decide(false));
+    buttons.append(yes, no);
+    card.append(label, buttons);
+    transcript.appendChild(card);
+    transcript.scrollTop = transcript.scrollHeight;
+}
+
+function closeConfirm(card, note) {
+    const buttons = card.querySelector('.confirm-buttons');
+    if (!buttons) return;
+    buttons.remove();
+    const n = document.createElement('div');
+    n.className = 'confirm-note';
+    n.textContent = note;
+    card.appendChild(n);
+}
+
+// Neue Nachricht = offene Vorschlaege verfallen (Server verwirft sie ebenfalls)
+function expireConfirms() {
+    document.querySelectorAll('.confirm').forEach(c => closeConfirm(c, 'Verfallen'));
+}
+
 // Text input fallback
 const textInput = document.getElementById('text-input');
 textInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && textInput.value.trim()) {
         const text = textInput.value.trim();
         textInput.value = '';
+        expireConfirms();
         addTranscript('user', text);
         setOrbState('thinking');
         status.textContent = 'Jarvis denkt nach...';

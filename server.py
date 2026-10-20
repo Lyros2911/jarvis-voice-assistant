@@ -11,6 +11,8 @@ import os
 import re
 import tempfile
 import time
+import traceback
+import uuid
 
 import anthropic
 import httpx
@@ -64,7 +66,12 @@ http = httpx.AsyncClient(timeout=30)
 
 
 class LLMError(Exception):
-    """Sprachmodell nicht erreichbar oder fehlerhafte Antwort."""
+    """Sprachmodell nicht erreichbar oder fehlerhafte Antwort.
+    str(e) = technisches Detail (nur Log), user_message = kurzer Satz fuer die Oberflaeche."""
+
+    def __init__(self, detail: str, user_message: str = "Mein Sprachmodell antwortet gerade nicht."):
+        super().__init__(detail)
+        self.user_message = user_message
 
 
 async def llm_chat(system: str, messages: list, max_tokens: int, image_png_b64: str = None) -> str:
@@ -82,9 +89,11 @@ async def llm_chat(system: str, messages: list, max_tokens: int, image_png_b64: 
                 "options": {"num_predict": max_tokens},
             }, timeout=OLLAMA_TIMEOUT)
         except httpx.ConnectError:
-            raise LLMError(f"Ollama ist unter {OLLAMA_URL} nicht erreichbar. Laeuft die Ollama-App?")
+            raise LLMError(f"Ollama unter {OLLAMA_URL} nicht erreichbar",
+                           "Mein Sprachmodell ist nicht erreichbar. Bitte prüfen Sie, ob Ollama läuft.")
         except httpx.TimeoutException:
-            raise LLMError(f"Ollama hat nach {OLLAMA_TIMEOUT:.0f} Sekunden nicht geantwortet.")
+            raise LLMError(f"Ollama-Timeout nach {OLLAMA_TIMEOUT:.0f} s",
+                           "Mein Sprachmodell braucht zu lange. Bitte versuchen Sie es noch einmal.")
         if resp.status_code != 200:
             raise LLMError(f"Ollama meldet Fehler {resp.status_code}: {resp.text[:200]}")
         content = resp.json().get("message", {}).get("content", "").strip()
@@ -298,6 +307,34 @@ def extract_action(text: str):
     return text, None
 
 
+# Jede Aktion braucht eine Bestaetigung in der UI. Nicht gelistete Typen werden verworfen.
+ACTION_LABELS = {
+    "SEARCH": "Im Internet suchen nach: {p}",
+    "BROWSE": "Webseite aufrufen und lesen: {p}",
+    "OPEN": "Im Browser öffnen: {p}",
+    "SCREEN": "Ein Bildschirmfoto des Macs aufnehmen und auswerten",
+    "NEWS": "Aktuelle Nachrichten abrufen",
+    "VAULT": "In den Notizen suchen nach: {p}",
+}
+ACTION_TTL = 300  # Sekunden, danach verfaellt ein Vorschlag
+
+
+def describe_action(action: dict) -> str:
+    payload = action["payload"].strip().splitlines()[0][:200] if action["payload"].strip() else ""
+    return ACTION_LABELS[action["type"]].format(p=payload or "—")
+
+
+async def say(ws: WebSocket, text: str, kind: str = "response"):
+    """Text (+ Sprachausgabe) an die UI. kind='error' wird dort als Fehlerzeile angezeigt."""
+    audio = await synthesize_speech(text)
+    await ws.send_json({
+        "type": "response",
+        "kind": kind,
+        "text": text,
+        "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
+    })
+
+
 async def synthesize_speech(text: str) -> bytes:
     if not text.strip():
         return b""
@@ -400,6 +437,8 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
         }
 
     state = conversations[session_id]
+    if state.pop("pending", None):
+        print("  Offener Aktionsvorschlag verworfen (neue Nachricht)", flush=True)
 
     # Kontext klassifizieren (deterministisch: Prefix > Sticky > Default)
     context, reason = classify_context(user_text, state)
@@ -419,78 +458,73 @@ async def process_message(session_id: str, user_text: str, ws: WebSocket):
     except LLMError as e:
         print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
         state["history"].pop()  # unbeantwortete Frage nicht im Verlauf lassen
-        error_text = f"Mein Sprachmodell ist nicht verfuegbar, {USER_ADDRESS}. {e}"
-        audio = await synthesize_speech(error_text)
-        await ws.send_json({
-            "type": "response",
-            "text": error_text,
-            "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
-        })
+        await say(ws, e.user_message, kind="error")
         return
     print(f"  LLM raw: {reply[:200]}", flush=True)
     spoken_text, action = extract_action(reply)
 
     # Speak the main response immediately
     if spoken_text:
-        audio = await synthesize_speech(spoken_text)
         print(f"  Jarvis: {spoken_text[:80]}", flush=True)
-        print(f"  Audio bytes: {len(audio)}", flush=True)
         state["history"].append({"role": "assistant", "content": spoken_text})
-        await ws.send_json({
-            "type": "response",
-            "text": spoken_text,
-            "audio": base64.b64encode(audio).decode("utf-8") if audio else "",
-        })
+        await say(ws, spoken_text)
 
-    # Execute action if any
+    # Aktionen nie automatisch: erst anzeigen, Ausfuehrung erst nach Bestaetigung in der UI
     if action:
-        print(f"  Action: {action['type']} -> {action['payload'][:100]}", flush=True)
-
-        # Quick voice feedback for SCREEN so user knows Jarvis is working
-        if action["type"] == "SCREEN":
-            hint = "Lassen Sie mich einen Blick auf Ihren Bildschirm werfen."
-            hint_audio = await synthesize_speech(hint)
-            await ws.send_json({
-                "type": "response",
-                "text": hint,
-                "audio": base64.b64encode(hint_audio).decode("utf-8") if hint_audio else "",
-            })
-
-        try:
-            action_result = await execute_action(action, context=context)
-            print(f"  Result: {action_result}", flush=True)
-        except Exception as e:
-            print(f"  Action error: {e}", flush=True)
-            action_result = f"Fehler: {e}"
-
-        if action["type"] == "OPEN":
-            # Just opened browser, nothing to summarize
+        if action["type"] not in ACTION_LABELS:
+            print(f"  Unbekannte Aktion verworfen: {action['type']}", flush=True)
             return
+        pending = {"id": uuid.uuid4().hex, "action": action, "context": context, "created": time.time()}
+        state["pending"] = pending
+        print(f"  Aktion wartet auf Bestaetigung: {action['type']} -> {action['payload'][:100]}", flush=True)
+        await ws.send_json({"type": "confirm", "id": pending["id"], "text": describe_action(action)})
 
-        # SEARCH, BROWSE, SCREEN — summarize results
-        if action_result and "fehlgeschlagen" not in action_result and not action_result.startswith("Fehler:"):
-            try:
-                summary = await llm_chat(
-                    f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 3 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
-                    [{"role": "user", "content": f"Fasse zusammen:\n\n{action_result}"}],
-                    max_tokens=250,
-                )
-                summary, _ = extract_action(summary)
-            except LLMError as e:
-                print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
-                summary = f"Mein Sprachmodell ist nicht verfuegbar, {USER_ADDRESS}. {e}"
-        elif action_result.startswith("Fehler:"):
-            summary = f"Das hat nicht funktioniert, {USER_ADDRESS}. {action_result}"
-        else:
-            summary = f"Das hat leider nicht funktioniert, {USER_ADDRESS}."
 
-        audio2 = await synthesize_speech(summary)
-        state["history"].append({"role": "assistant", "content": summary})
-        await ws.send_json({
-            "type": "response",
-            "text": summary,
-            "audio": base64.b64encode(audio2).decode("utf-8") if audio2 else "",
-        })
+async def run_confirmed_action(session_id: str, action_id: str, approved: bool, ws: WebSocket):
+    """Fuehrt eine vorgeschlagene Aktion aus — nur wenn ID passt, nicht abgelaufen, und bestaetigt."""
+    state = conversations.get(session_id) or {}
+    pending = state.get("pending")
+    if not pending or pending["id"] != action_id or time.time() - pending["created"] > ACTION_TTL:
+        state.pop("pending", None)
+        await say(ws, "Diese Aktion ist nicht mehr aktuell.", kind="error")
+        return
+    state.pop("pending")
+    action, context = pending["action"], pending["context"]
+    if not approved:
+        print(f"  Aktion abgelehnt: {action['type']}", flush=True)
+        await ws.send_json({"type": "status", "text": "Aktion abgebrochen."})
+        return
+    print(f"  Aktion bestaetigt: {action['type']} -> {action['payload'][:100]}", flush=True)
+
+    try:
+        action_result = await execute_action(action, context=context)
+        print(f"  Result: {action_result[:300]}", flush=True)
+    except Exception:
+        print("  Action error:\n" + traceback.format_exc(), flush=True)
+        await say(ws, f"Das hat leider nicht funktioniert, {USER_ADDRESS}.", kind="error")
+        return
+
+    if action["type"] == "OPEN":
+        # Just opened browser, nothing to summarize
+        return
+
+    # SEARCH, BROWSE, SCREEN, NEWS, VAULT — summarize results
+    if not action_result or "fehlgeschlagen" in action_result or "nicht erreichbar" in action_result:
+        await say(ws, f"Das hat leider nicht funktioniert, {USER_ADDRESS}.", kind="error")
+        return
+    try:
+        summary = await llm_chat(
+            f"Du bist Jarvis. Fasse die folgenden Informationen KURZ auf Deutsch zusammen, maximal 3 Saetze, im Jarvis-Stil. Sprich den Nutzer als {USER_ADDRESS} an. KEINE Tags in eckigen Klammern. KEINE ACTION-Tags.",
+            [{"role": "user", "content": f"Fasse zusammen:\n\n{action_result}"}],
+            max_tokens=250,
+        )
+        summary, _ = extract_action(summary)  # Folge-Aktionen aus Zusammenfassungen werden nie ausgefuehrt
+    except LLMError as e:
+        print(f"  LLM-FEHLER ({LLM_PROVIDER}): {e}", flush=True)
+        await say(ws, e.user_message, kind="error")
+        return
+    state.setdefault("history", []).append({"role": "assistant", "content": summary})
+    await say(ws, summary)
 
 
 async def transcribe_audio(audio_base64: str) -> str:
@@ -536,28 +570,40 @@ async def websocket_endpoint(ws: WebSocket):
         while True:
             data = await ws.receive_json()
             msg_type = data.get("type", "text")
-
-            if msg_type == "audio":
-                audio_b64 = data.get("audio", "")
-                if not audio_b64:
-                    continue
-                print(f"  [whisper] Transkribiere Audio...", flush=True)
-                user_text = await transcribe_audio(audio_b64)
-                print(f"  [whisper] Ergebnis: {user_text}", flush=True)
-                if not user_text:
-                    await ws.send_json({"type": "status", "text": "Nichts erkannt — nochmal versuchen"})
-                    continue
-                await ws.send_json({"type": "transcript", "text": user_text})
-                await process_message(session_id, user_text, ws)
-            else:
-                user_text = data.get("text", "").strip()
-                if not user_text:
-                    continue
-                print(f"  You:    {user_text}", flush=True)
-                await process_message(session_id, user_text, ws)
+            try:
+                await handle_ws_message(session_id, msg_type, data, ws)
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                # Details nur ins Log, in der UI ein kurzer Satz
+                print("[jarvis] Unerwarteter Fehler:\n" + traceback.format_exc(), flush=True)
+                await say(ws, "Da ist etwas schiefgelaufen. Bitte versuchen Sie es noch einmal.", kind="error")
 
     except WebSocketDisconnect:
         conversations.pop(session_id, None)
+
+
+async def handle_ws_message(session_id: str, msg_type: str, data: dict, ws: WebSocket):
+    if msg_type == "confirm":
+        await run_confirmed_action(session_id, str(data.get("id", "")), data.get("approve") is True, ws)
+    elif msg_type == "audio":
+        audio_b64 = data.get("audio", "")
+        if not audio_b64:
+            return
+        print(f"  [whisper] Transkribiere Audio...", flush=True)
+        user_text = await transcribe_audio(audio_b64)
+        print(f"  [whisper] Ergebnis: {user_text}", flush=True)
+        if not user_text:
+            await ws.send_json({"type": "status", "text": "Nichts erkannt — nochmal versuchen"})
+            return
+        await ws.send_json({"type": "transcript", "text": user_text})
+        await process_message(session_id, user_text, ws)
+    else:
+        user_text = data.get("text", "").strip()
+        if not user_text:
+            return
+        print(f"  You:    {user_text}", flush=True)
+        await process_message(session_id, user_text, ws)
 
 
 app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "frontend")), name="static")

@@ -9,26 +9,32 @@ body {
     color: #e0e0e0;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     height: 100vh;
+    height: 100dvh; /* iOS: sichtbare Hoehe ohne Safari-Leisten */
     overflow: hidden;
-    display: flex;
-    justify-content: center;
-    align-items: center;
 }
 
+/* Spalte ueber die volle Hoehe: Orb oben, Verlauf scrollt, Eingabe unten im Fluss */
 #app {
     text-align: center;
     width: 100%;
+    max-width: 600px;
+    height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    padding: calc(24px + env(safe-area-inset-top)) 0 0;
 }
 
 #orb-container {
     cursor: pointer;
-    display: inline-block;
-    margin-bottom: 40px;
+    align-self: center;
+    flex: none;
+    margin-bottom: 24px;
 }
 
 #orb {
-    width: 150px;
-    height: 150px;
+    width: min(150px, 32vw);
+    height: min(150px, 32vw);
     border-radius: 50%;
     transition: all 0.4s ease;
 }
@@ -74,17 +80,20 @@ body {
 #status {
     font-size: 14px;
     color: #666;
-    margin-bottom: 20px;
+    margin-bottom: 16px;
     min-height: 20px;
+    flex: none;
+    padding: 0 16px;
 }
 
 #transcript {
-    max-width: 600px;
-    margin: 0 auto;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
     text-align: left;
-    max-height: 300px;
     overflow-y: auto;
-    padding: 0 20px;
+    -webkit-overflow-scrolling: touch;
+    padding: 0 16px 12px;
 }
 
 #transcript .user {
@@ -99,13 +108,59 @@ body {
     font-size: 14px;
 }
 
+#transcript .error {
+    color: #ff8a7a;
+    margin-bottom: 16px;
+    font-size: 14px;
+}
+
+.confirm {
+    border: 1px solid rgba(201, 162, 39, 0.5);
+    background: rgba(201, 162, 39, 0.08);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 16px;
+    font-size: 14px;
+    color: #e8d38a;
+    overflow-wrap: anywhere;
+}
+
+.confirm-buttons {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.confirm-buttons button {
+    flex: 1;
+    padding: 10px;
+    font-size: 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e0e0e0;
+    cursor: pointer;
+    font-family: inherit;
+}
+
+.confirm-buttons button.yes {
+    background: #8b6914;
+    border-color: #c9a227;
+    color: #fff;
+}
+
+.confirm-note {
+    margin-top: 8px;
+    color: #888;
+    font-size: 13px;
+}
+
 #input-bar {
-    position: fixed;
-    bottom: 20px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 90%;
+    flex: none;
+    width: 100%;
     max-width: 500px;
+    align-self: center;
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
 }
 
 #text-input {
@@ -115,7 +170,7 @@ body {
     border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: 24px;
     color: #e0e0e0;
-    font-size: 14px;
+    font-size: 16px; /* unter 16px zoomt iOS beim Fokus und verschiebt das Layout */
     outline: none;
     font-family: inherit;
 }
