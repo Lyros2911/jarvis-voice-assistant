@@ -31,6 +31,22 @@ def load_env(path: str) -> dict:
     return env
 
 
+def secret_from(env: dict, config: dict, env_key: str, config_key: str) -> str:
+    """API-Key bevorzugt aus .env (chmod 600), config.json nur als Rueckfall.
+
+    Der Rueckfall wird mit Namen (nie Wert) gemeldet, damit Klartext-Keys in
+    config.json auffallen und dorthin umziehen koennen.
+    """
+    value = env.get(env_key, "")
+    if value:
+        return value
+    value = config.get(config_key, "")
+    if value:
+        print(f"[access] WARNUNG: {env_key} kommt aus config.json ({config_key}) — "
+              f"bitte nach .env verschieben und aus config.json entfernen", flush=True)
+    return value
+
+
 class AccessGuard:
     def __init__(self, token: str, allowed_networks: list[str]):
         if not token or len(token) < 32:

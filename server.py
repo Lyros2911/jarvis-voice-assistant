@@ -24,7 +24,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 
-from access import COOKIE_MAX_AGE, COOKIE_NAME, LOGIN_PAGE, AccessGuard, load_env
+from access import COOKIE_MAX_AGE, COOKIE_NAME, LOGIN_PAGE, AccessGuard, load_env, secret_from
 
 # Load config
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
@@ -50,9 +50,11 @@ SERVER_PORT = int(config.get("server_port", 8340))
 ALLOWED_NETWORKS = config.get("allowed_networks", ["127.0.0.1/32"])
 _env = load_env(os.path.join(os.path.dirname(__file__), ".env"))
 guard = AccessGuard(_env.get("JARVIS_ACCESS_TOKEN", ""), ALLOWED_NETWORKS)
+# API-Keys aus .env (chmod 600); config.json nur noch als Rueckfall mit Warnung
+ELEVENLABS_API_KEY = secret_from(_env, config, "ELEVENLABS_API_KEY", "elevenlabs_api_key")
+ANTHROPIC_API_KEY = secret_from(_env, config, "ANTHROPIC_API_KEY", "anthropic_api_key") if LLM_PROVIDER == "anthropic" else ""
 del _env
 
-ELEVENLABS_API_KEY = config["elevenlabs_api_key"]
 ELEVENLABS_VOICE_ID = config.get("elevenlabs_voice_id", "rDmv3mOhK6TnhYWckFaD")
 USER_NAME = config.get("user_name", "Gottfried")
 USER_ADDRESS = config.get("user_address", "Gottfried")
@@ -64,7 +66,7 @@ VAULT_CONTEXTS = config.get("vault_contexts", {})
 DEFAULT_CONTEXT = config.get("default_context", "auryx")
 
 # Anthropic-Client nur, wenn er der aktive Anbieter ist (Key wird sonst nicht gelesen).
-ai = anthropic.AsyncAnthropic(api_key=config["anthropic_api_key"]) if LLM_PROVIDER == "anthropic" else None
+ai = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY) if LLM_PROVIDER == "anthropic" else None
 http = httpx.AsyncClient(timeout=30)
 
 
