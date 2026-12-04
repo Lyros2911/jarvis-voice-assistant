@@ -12,11 +12,15 @@ YOUTUBE_URL=$(jq -r '.youtube_track // empty' "$CONFIG_PATH")
 BROWSER_URLS=$(jq -r '.browser_urls[]? // empty' "$CONFIG_PATH" 2>/dev/null)
 JARVIS_URL="http://$(jq -r '.server_host // "127.0.0.1"' "$CONFIG_PATH"):$(jq -r '.server_port // 8340' "$CONFIG_PATH")"
 
-# 1. Start server in background
+# 1. Start server in background — nur wenn er nicht schon laeuft (z. B. als LaunchAgent cloud.auryx.jarvis)
 cd "$PROJECT_DIR"
-$VENV_PYTHON server.py &
-SERVER_PID=$!
-echo "[jarvis] Server started (PID $SERVER_PID)"
+if curl -s -o /dev/null "$JARVIS_URL"; then
+    echo "[jarvis] Server laeuft bereits ($JARVIS_URL)"
+else
+    $VENV_PYTHON server.py &
+    SERVER_PID=$!
+    echo "[jarvis] Server started (PID $SERVER_PID)"
+fi
 
 # 2. Wait for server to be ready
 for i in $(seq 1 15); do
@@ -49,4 +53,4 @@ if [ -n "$CODE_APPS" ]; then
 fi
 
 echo "[jarvis] Session launched — Jarvis is ready!"
-wait $SERVER_PID
+[ -n "${SERVER_PID:-}" ] && wait "$SERVER_PID"
